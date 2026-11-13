@@ -10,6 +10,7 @@
 #define MAX_ORIGIN_DEST 16 // +1 for \0
 #define PIPE_NAME_SIZE 64
 #define CENTRAL_PIPE_NAME_SIZE 256
+
 #define ENV_CENTRAL_PIPE "CENTRAL_PIPE"
 
 // msg type ids

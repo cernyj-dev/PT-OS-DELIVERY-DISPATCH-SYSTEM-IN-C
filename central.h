@@ -11,6 +11,10 @@
 #define DEFAULT_BINDIR "."
 #define LOCK_FILE "./central.lock" // to ensure no two centrals running at the same time
 
+#define ENV_MAXESTAFETAS "MAXESTAFETAS"
+#define ENV_PRAZOACEITA "PRAZOACEITA"
+#define ENV_BINDIR "BINDIR"
+
 // estafeta struct to track its properties, including the name, pipes and status
 typedef struct {
     int id;
