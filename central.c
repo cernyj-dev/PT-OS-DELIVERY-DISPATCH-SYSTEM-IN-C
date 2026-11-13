@@ -20,12 +20,16 @@ void cleanupAndExit(int sig) {
     
     // unlink (therefore delete after end of this process) our link file so future runs can run
     unlink(LOCK_FILE);
-    _exit(sig);
+    exit(sig);
 }
 
 void handleSignal(int sig) {
     // const char *msg = "\nhandleSignal executed";
     // write(STDOUT_FILENO, msg, strlen(msg));
+
+    if (sig == SIGINT || sig == SIGTERM) {
+        keepRunning = 0;
+    }
     keepRunning = 0;
 }
 
@@ -97,38 +101,38 @@ void initializeState(central_state_t* state) {
 }
 
 void enrichStateWithEnv(central_state_t* state) {
-    char *centralPipe = getenv("CENTRAL_PIPE");
+    char *centralPipe = getenv(ENV_CENTRAL_PIPE);
     if(centralPipe == NULL || strlen(centralPipe) == 0) {
         printf("[Error]: CENTRAL_PIPE environment variable either doesnt exist or is empty. Exiting...\n");
         cleanupAndExit(1);
     }
     snprintf(state->centralPipeName, sizeof(state->centralPipeName), "%s", centralPipe);
 
-    char *bindir = getenv("BINDIR");
-    if(bindir != NULL) {
+    char *bindir = getenv(ENV_BINDIR);
+    if(bindir != NULL && strlen(bindir) > 0) {
         snprintf(state->bindir, sizeof(state->bindir), "%s", bindir);
     }
 
-    char *maxEstafetas = getenv("MAXESTAFETAS");
+    char *maxEstafetas = getenv(ENV_MAXESTAFETAS);
      if(maxEstafetas != NULL) {
         int output = -1;
         if(validateAndConvertTxtToPosNum(maxEstafetas, &output)) {
             state->maxEstafetas = output;
         }
         else {
-            printf("[Error]: Wrong value in MAXESTAFETAS env. var. value: non-number. Exiting...\n");
+            printf("[Error]: Wrong value in %s env. var. value: non-number. Exiting...\n", ENV_MAXESTAFETAS);
             cleanupAndExit(1);
         }
     }
 
-    char *window = getenv("PRAZOACEITA");
+    char *window = getenv(ENV_PRAZOACEITA);
      if(window != NULL) {
         int output = -1;
         if(validateAndConvertTxtToPosNum(window, &output)) {
             state->acceptanceWindow = output;
         }
         else {
-            printf("[Error]: Wrong value in PRAZOACEITA env. var. value: non-number. Exiting...\n");
+            printf("[Error]: Wrong value in %s env. var. value: non-number. Exiting...\n", ENV_PRAZOACEITA);
             cleanupAndExit(1);
         }
     }
@@ -241,7 +245,7 @@ int main(int argc, char *argv[]) {
     setupSignalHandlers();
 
     if(isAlreadyRunning()) {
-        printf("Another central instance is already running. Closing...");
+        printf("Another central instance is already running. Closing...\n");
         return 1;
     }
 
