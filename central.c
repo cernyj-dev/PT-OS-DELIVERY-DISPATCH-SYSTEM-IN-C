@@ -394,13 +394,12 @@ int main(int argc, char *argv[]) {
     // closing the tarif pipe resulting in tarifador stdin getting an EOF 
     // as there are no write ends anymore
     close(state.toTarifFd);
+    close(state.fromTarifFd);
 
     // wait until tarifador subprocess dies - prevention of creating a zombie process
+    // kernel cleanup closes fromTarifFd write end on tarifador side
     waitpid(state.tarifPid, NULL, 0);
 
-    // kernel cleanup closes fromTarifFd write end on tarifador side
-    // but we still need to close the read end on central side 
-    close(state.fromTarifFd);
 
     cleanupAndExit(0);
     return 0;
