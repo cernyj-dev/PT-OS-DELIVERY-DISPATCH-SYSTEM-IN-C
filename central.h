@@ -2,18 +2,20 @@
 #define CENTRAL_H
 
 #include <time.h>
+#include <pthread.h>
 #include "common.h"
 
 #define DEFAULT_ESTAFETAS 10
 #define MAX_ESTAFETAS 20
 #define DEFAULT_WINDOW 30
-#define MAX_PENDING_REQ 30 // request arriving when > 30 -> discarded with a record on the administrators terminal
+#define MAX_UNASSIGNED 30 // request arriving when > 30 -> discarded with a record on the administrators terminal
 #define DEFAULT_BINDIR "."
 #define LOCK_FILE "./central.lock" // to ensure no two centrals running at the same time
 
 #define ENV_MAXESTAFETAS "MAXESTAFETAS"
 #define ENV_PRAZOACEITA "PRAZOACEITA"
 #define ENV_BINDIR "BINDIR"
+#define BINDIR_MAX_LEN 256
 
 // estafeta struct to track its properties, including the name, pipes and status
 typedef struct {
@@ -22,8 +24,12 @@ typedef struct {
     char pipeCentraltoEstafeta[PIPE_NAME_SIZE];
     char pipeEstafetatoCentral[PIPE_NAME_SIZE];
     int isActive;
-    int currentRequestsHandled;
+    int completedCount;
     double totalEarned;
+
+    int toCourierFd; // write end of c2e
+    int fromCourierFd; // read end of e2c
+    int busyReqIdx; // request idx, -1 = free 
 } estafeta_t;
 
 // status enum for request_t
@@ -43,14 +49,19 @@ typedef struct {
     double weight;
     double price;
     enum Status status;
-    time_t timestamp;
+    time_t timestamp; // arrival time
+
+    int inUse; // marks occupied slot
+    time_t deadline; // expire time -> arrival + window
+    int remainingWindow; // window seconds left when courier accepts
+    int courierIdx; // what courier is resolving this request at the moment 
 } request_t;
 
 // overall central state
 typedef struct {
     int maxEstafetas;
     int acceptanceWindow;
-    char bindir[256];
+    char bindir[BINDIR_MAX_LEN];
     char centralPipeName[CENTRAL_PIPE_NAME_SIZE];
 
     pid_t tarifPid;
@@ -64,7 +75,15 @@ typedef struct {
     int totalLost;
     double totalValueCompleted;
 
-    request_t requests[MAX_PENDING_REQ];
+    int centralPipeFd; // open central pipe fd
+    int centralPipeCreated; // indicator
+    pthread_mutex_t lock, tarifLock; // locks for this struct and the tarifador comms
+    pthread_cond_t windowCond, couriersDoneCond; // timer, courier done (shutdown use case)
+    int shuttingDown; // stop flag
+    int activeCourierThreads; // counter for running courier threads
+    pthread_t centralPipeReaderTid, timerTid; // thread for reading from central, timer thread
+    
+    request_t requests[MAX_UNASSIGNED + MAX_ESTAFETAS];
     estafeta_t couriers[MAX_ESTAFETAS];
 } central_state_t;
 

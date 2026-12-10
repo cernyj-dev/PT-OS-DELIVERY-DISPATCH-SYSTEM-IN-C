@@ -11,7 +11,10 @@
 #define PIPE_NAME_SIZE 64
 #define CENTRAL_PIPE_NAME_SIZE 256
 
+// pipes
 #define ENV_CENTRAL_PIPE "CENTRAL_PIPE"
+#define ESTAFETA_PIPE_TEMPLATE_C2E "/tmp/estafeta_%d_c2e"
+#define ESTAFETA_PIPE_TEMPLATE_E2C "/tmp/estafeta_%d_e2c"
 
 // msg type ids
 #define MSG_TYPE_NEW_ORDER "pedido"
@@ -21,13 +24,6 @@
 #define MSG_TYPE_COMMAND "comando"
 #define MSG_TYPE_RESPONSE "resposta"
 
-// cmds for msg_cmd_estafeta_t
-enum EstCmd {
-    CMD_DELIVERED,
-    CMD_STATUS,
-    CMD_EARNINGS,
-    CMD_QUIT
-};
 
 // msg reading is gonna be in two parts: reading the header and then reading the rest based on the type
 // this way writing is simply just sending the structured msg
@@ -45,7 +41,7 @@ typedef struct {
 // [comms] rider registering to central pipe of central
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "RegistoEst" = MSG_TYPE_RIDER_REGISTRATION
-    int estafeta_id;
+    int estafeta_pid;
     char name[30];
     char pipeCentraltoEstafeta[PIPE_NAME_SIZE];
     char pipeEstafetatoCentral[PIPE_NAME_SIZE];
@@ -69,16 +65,34 @@ typedef struct {
 } msg_accept_t;
 
 // [comms] estafeta -> central - to send cmds (w/o parametres) like delivered / status / earnings / quit
+// cmds for msg_cmd_estafeta_t
+enum EstCmd {
+    CMD_DELIVERED,
+    CMD_STATUS,
+    CMD_EARNINGS,
+    CMD_QUIT
+};
+
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "comando" = MSG_TYPE_COMMAND
     enum EstCmd command;
-    int estafeta_id;
 } msg_cmd_estafeta_t;
 
 // [comms] central -> estafeta (command reply / shutdown notice)
+// responses from central to estafeta
+enum EstResp {
+    RESP_OK,
+    RESP_TAKEN,
+    RESP_EXPIRED,
+    RESP_NOT_FOUND,
+    RESP_BUSY,
+    RESP_REJECTED,
+    RESP_SHUTDOWN
+};
+
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "resposta" = MSG_TYPE_RESPONSE
-    int success;
+    enum EstResp code;
     char message[256];
 } msg_resposta_t;
 
