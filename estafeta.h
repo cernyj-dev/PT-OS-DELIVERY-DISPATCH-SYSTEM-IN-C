@@ -1,6 +1,8 @@
 #ifndef ESTAFETA_H
 #define ESTAFETA_H
 
+#include <pthread.h>
+
 #include "common.h"
 
 #define ESTAFETA_NAME_SIZE 30
@@ -16,5 +18,16 @@ typedef struct {
     int inPipeFd; //pipeCentraltoEstafeta (read)
     int outPipeFd; // pipeEstafetatoCentral (write)
 } estafeta_settings_t;
+
+// runtime state shared by main and the reader thread
+typedef struct {
+    estafeta_settings_t settings;
+
+    // threads
+    pthread_mutex_t lock; // protects the two flags below
+    int stopping; // main -> reader: we are leaving, stop reading
+    int centralGone; // reader -> main: central terminated, leave
+    pthread_t mainTid, readerTid; // for waking each other up with SIGUSR1
+} estafeta_state_t;
 
 #endif /* ESTAFETA_H */

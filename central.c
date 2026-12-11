@@ -512,6 +512,7 @@ void *courierThread(void* arg){
     char e2c[PIPE_NAME_SIZE];
     strncpy(c2e, pkg->c2e, PIPE_NAME_SIZE);
 
+    estafeta_t* courier = NULL;
     
 
     int slotIdx = pkg->slotIdx;
@@ -520,6 +521,7 @@ void *courierThread(void* arg){
     if(slotIdx >= 0) {
         pthread_mutex_lock(&state->lock);
         state->couriers[slotIdx].threadTid = pthread_self();
+        courier = &state->couriers[slotIdx];
         strncpy(e2c, state->couriers[slotIdx].pipeEstafetatoCentral, PIPE_NAME_SIZE);
         pthread_mutex_unlock(&state->lock);
     }
@@ -530,45 +532,89 @@ void *courierThread(void* arg){
     c2eFd = open(c2e, O_WRONLY); 
     if(c2eFd < 0) ok = 0;
 
-    msg_resposta_t response;
+    msg_resposta_t response = {0};
     strncpy(response.type, MSG_TYPE_RESPONSE, TYPE_HEADER_SIZE);
+    
+    // rejection path
     if(ok && slotIdx < 0){
         ok = 0;
         response.code = RESP_REJECTED;
         switch (slotIdx) {
             case REG_REJ_SHUTDOWN:
-                snprintf(response.message, MESSAGE_MAX_SIZE, "Registration rejected: system shutting down.");
+                snprintf(response.message, sizeof(response.message), "Registration rejected: system shutting down.");
                 break;  
             case REG_REJ_MAX_CAP:
-                snprintf(response.message, MESSAGE_MAX_SIZE, "Registration rejected: maximum capacity");
+                snprintf(response.message, sizeof(response.message), "Registration rejected: maximum capacity");
                 break;
             case REG_REJ_DUPLICATE:
-                snprintf(response.message, MESSAGE_MAX_SIZE, "Registration rejected: name already in use.");
+                snprintf(response.message, sizeof(response.message), "Registration rejected: name already in use.");
                 break;
         }
         write(c2eFd, &response, sizeof(response));
     }
+    // acceptance path
     else if (ok){
         response.code = RESP_OK;
-        write(c2eFd, &response, sizeof(response));
+        if(write(c2eFd, &response, sizeof(response)) != sizeof(response)) ok = 0;
 
-        e2cFd = open(e2c, O_RDONLY);
+        if(ok) e2cFd = open(e2c, O_RDONLY);
         if (e2cFd < 0) ok = 0;
     }
-
+    // acceptance path after write succeeds
     if(ok) {
         pthread_mutex_lock(&state->lock);
-        state->couriers[slotIdx].fromCourierFd = e2cFd; 
-        state->couriers[slotIdx].toCourierFd = c2eFd;
+        courier->fromCourierFd = e2cFd; 
+        courier->toCourierFd = c2eFd;
         announceAllReqToCour(state, slotIdx);
-        printf("courier %d registered\n", slotIdx);
+        printf("courier \"%s\" registered\n", courier->name);
         pthread_mutex_unlock(&state->lock);
+
+        // read loop of designated estafeta process
+        while(!shouldStop(state)){
+            msg_header_t header;
+            ssize_t bytesRead = read(e2cFd, &header, sizeof(header));
+            // EOF returned -> kernel closed pipe from writers end - no estafeta anymore -> death
+            if (bytesRead == 0) {
+                printf("courier \"%s\" disconnected\ny", courier->name);
+                break;
+            }
+            // read error
+            else if(bytesRead < 0){
+                // interrupt error -> caused by SIGUSR1 -> shutdown
+                if(errno == EINTR) continue;
+                // something else
+                else break;
+            }
+            if(strncmp(header.type, MSG_TYPE_COMMAND, TYPE_HEADER_SIZE) == 0){
+                msg_cmd_estafeta_t cmdMsg;
+                memcpy(cmdMsg.type, header.type, TYPE_HEADER_SIZE);
+
+                ssize_t restSize = sizeof(cmdMsg) - TYPE_HEADER_SIZE;
+                bytesRead = read(e2cFd, (char*)&cmdMsg + TYPE_HEADER_SIZE, restSize);
+                if(bytesRead != restSize){
+                    printf("[Error]: Incomplete \"%s\" command on e2c pipe\n", header.type);
+                    continue;
+                }
+            }
+            if(strncmp(header.type, MSG_TYPE_RIDER_ACCEPTS, TYPE_HEADER_SIZE) == 0){
+                msg_accept_t acceptMsg;
+                memcpy(acceptMsg.type, header.type, TYPE_HEADER_SIZE);
+
+                ssize_t restSize = sizeof(acceptMsg) - TYPE_HEADER_SIZE;
+                bytesRead = read(e2cFd, (char*)&acceptMsg + TYPE_HEADER_SIZE, restSize);
+                if(bytesRead != restSize){
+                    printf("[Error]: Incomplete \"%s\" accept on e2c pipe\n", header.type);
+                    continue;
+                }
+            }
+            // success
+            printf("message \"%s\" from \"%s\"\n", header.type, courier->name);
+        }
     }
 
     // cleanup
     pthread_mutex_lock(&state->lock);
     if(slotIdx >= 0) {
-        estafeta_t* courier = &state->couriers[slotIdx];
         // take slot out of use -> no other thread writes to an fd about to be closed
         courier->isActive = 0;
         courier->busyReqIdx = -1;
