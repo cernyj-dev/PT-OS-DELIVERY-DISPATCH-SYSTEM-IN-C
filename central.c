@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <limits.h>
 
 #include "central.h"
 #include "common.h"
@@ -17,7 +18,7 @@
 volatile sig_atomic_t keepRunning = 1;
 
 void cleanupAndExit(int sig, central_state_t* state) {
-    // const char *msg = "\ncleanupAndExit executed\n";
+    // const char* msg = "\ncleanupAndExit executed\n";
     // write(STDOUT_FILENO, msg, strlen(msg));
     
     // unlink (therefore delete after end of this process) our link file so future runs can run
@@ -31,7 +32,7 @@ void cleanupAndExit(int sig, central_state_t* state) {
 }
 
 void handleSignal(int sig) {
-    // const char *msg = "\nhandleSignal executed";
+    // const char* msg = "\nhandleSignal executed";
     // write(STDOUT_FILENO, msg, strlen(msg));
 
     if(sig == SIGINT || sig == SIGTERM) {
@@ -101,7 +102,7 @@ bool isAlreadyRunning() {
 
 // === VALIDATION ===
 bool validateAndConvertTxtToPosNum(const char* txt, int* output) {
-    char *endptr;
+    char* endptr;
     *output = (int) strtol(txt, &endptr, 10);
     if(*endptr != '\0' || *output <= 0){
         return false;
@@ -194,19 +195,19 @@ void initializeState(central_state_t* state) {
 }
 
 void enrichStateWithEnv(central_state_t* state) {
-    char *centralPipe = getenv(ENV_CENTRAL_PIPE);
+    char* centralPipe = getenv(ENV_CENTRAL_PIPE);
     if(centralPipe == NULL || strlen(centralPipe) == 0) {
         printf("[Error]: CENTRAL_PIPE environment variable either doesnt exist or is empty. Exiting...\n");
         cleanupAndExit(1, state);
     }
     snprintf(state->centralPipeName, sizeof(state->centralPipeName), "%s", centralPipe);
 
-    char *bindir = getenv(ENV_BINDIR);
+    char* bindir = getenv(ENV_BINDIR);
     if(bindir != NULL && strlen(bindir) > 0) {
         snprintf(state->bindir, sizeof(state->bindir), "%s", bindir);
     }
 
-    char *maxEstafetas = getenv(ENV_MAXESTAFETAS);
+    char* maxEstafetas = getenv(ENV_MAXESTAFETAS);
      if(maxEstafetas != NULL) {
         int output = -1;
         if(validateAndConvertTxtToPosNum(maxEstafetas, &output)) {
@@ -218,7 +219,7 @@ void enrichStateWithEnv(central_state_t* state) {
         }
     }
 
-    char *window = getenv(ENV_PRAZOACEITA);
+    char* window = getenv(ENV_PRAZOACEITA);
      if(window != NULL) {
         int output = -1;
         if(validateAndConvertTxtToPosNum(window, &output)) {
@@ -337,10 +338,97 @@ void tarifadorSetup(central_state_t* state, int* pipeToTarif, int* pipeFromTarif
     }
 }
 
+
+// === THREADS ===
+// reads the shutdown flag under the lock, inspired by lab6 Ex1/Ex4 pattern
+bool shouldStop(central_state_t* state) {
+    pthread_mutex_lock(&state->lock);
+    int stop = state->shuttingDown;
+    pthread_mutex_unlock(&state->lock);
+    return stop;
+}
+
+bool priceRequest(central_state_t* state, char* origin, char* destination, double* weight, double* distance, double* price) {
+    pthread_mutex_lock(&state->tarifLock);
+    
+    char toSend[128];
+    snprintf(toSend, sizeof(toSend), "%s %s %f\n", origin, destination, *weight);
+
+    if(write(state->toTarifFd, toSend, strlen(toSend)) < 0) {
+        printf("Writing to tarifador pipe failed\n");
+        kill(getpid(), SIGTERM); // dead tarifador -> let main thread know (as worker threads have SIGTERM blocked)
+        pthread_mutex_unlock(&state->tarifLock);
+        return false;
+    }
+
+    // read the response and capture number of bytes read for manual null termination
+    char toRead[256];
+    ssize_t bytesRead = read(state->fromTarifFd, toRead, sizeof(toRead) - 1);
+    if(bytesRead <= 0) {
+        printf("Reading from tarifador pipe failed\n");
+        kill(getpid(), SIGTERM);
+        pthread_mutex_unlock(&state->tarifLock);
+        return false;
+    }
+    toRead[bytesRead] = '\0';
+
+    if(sscanf(toRead, "%lf %lf", distance, price) != 2) {
+        printf("Tarifador returned the wrong number of results (not 2)\n");
+        pthread_mutex_unlock(&state->tarifLock);
+        return false;
+    }
+
+    pthread_mutex_unlock(&state->tarifLock);
+    return true;
+}
+
+// announce all unassigned, in use and without past deadline requests to one specific courier. 
+// called with state.lock held
+void announceAllReqToCour(central_state_t* state, int courierIdx) {
+    msg_anuncio_t msg = {0};
+
+    for(int i = 0; i < MAX_ESTAFETAS + MAX_UNASSIGNED; i++) {
+        request_t* request = &state->requests[i];
+        // if unassigned & inUse & unexpired (meaning no assigned request)
+        if(request->status == UNASSIGNED && request->inUse == 1 && request->deadline > time(NULL)) {
+            int reqIdx = i;
+            strncpy(msg.type, MSG_TYPE_ANNOUNCEMENT, TYPE_HEADER_SIZE); 
+            memcpy(msg.origin, state->requests[reqIdx].origin, MAX_ORIGIN_DEST);
+            memcpy(msg.destination, state->requests[reqIdx].destination, MAX_ORIGIN_DEST);
+            msg.weight = state->requests[reqIdx].weight;
+            msg.price = state->requests[reqIdx].price;
+            msg.requestId = state->requests[reqIdx].requestId;
+            msg.timeLeft = state->requests[reqIdx].deadline - time(NULL);
+
+            write(state->couriers[courierIdx].toCourierFd, &msg, sizeof(msg));
+        }
+    }
+}
+
+// announce one requests to all active and free couriers 
+// called with state.lock held
+void announceReqToFreeCouriers(central_state_t* state, int reqIdx){
+    msg_anuncio_t msg = {0};
+
+    strncpy(msg.type, MSG_TYPE_ANNOUNCEMENT, TYPE_HEADER_SIZE); 
+    memcpy(msg.origin, state->requests[reqIdx].origin, MAX_ORIGIN_DEST);
+    memcpy(msg.destination, state->requests[reqIdx].destination, MAX_ORIGIN_DEST);
+    msg.weight = state->requests[reqIdx].weight;
+    msg.price = state->requests[reqIdx].price;
+    msg.requestId = state->requests[reqIdx].requestId;
+    msg.timeLeft = state->requests[reqIdx].deadline - time(NULL);
+
+    for(int i = 0; i < MAX_ESTAFETAS; i++) {
+        estafeta_t* courier = &state->couriers[i];
+        // if active & free (meaning no assigned request)
+        if(courier->isActive == 1 && courier->busyReqIdx == -1) {
+            write(courier->toCourierFd, &msg, sizeof(msg));
+        }
+    }
+}
+
 // called by the central pipe reader for every "pedido" message
 void handleNewOrder(central_state_t* state, msg_gerador_t* message) {
-    (void)state; // used by steps 2 and 3
-
     // edge case: body is char[50], copy & terminate with \0 to be sure
     char body[BODY_PAYLOAD_SIZE + 1];
     memcpy(body, message->body, BODY_PAYLOAD_SIZE);
@@ -358,32 +446,259 @@ void handleNewOrder(central_state_t* state, msg_gerador_t* message) {
     }
 
     if(!validateOrderFields(origin, destination, &weight)) {
-        printf("[Error]: Request %d from gerador discarded\n", id);
+        printf("[Error]: Request %d from gerador discarded. Field validation error\n", id);
+        return;
+    }
+    double distance, price;
+    if(!priceRequest(state, origin, destination, &weight, &distance, &price)) {
+        printf("[Error]: Request %d from gerador discarded. Price request error\n", id);
         return;
     }
 
-    // TODO step 2: priceRequest(...) -> holds tarifLock only, NOT state->lock
-    // TODO step 3: lock state->lock, store in a free slot, announce, signal windowCond, unlock
-    printf("Request %d received: %s -> %s, %.1f kg\n", id, origin, destination, weight);
+
+    pthread_mutex_lock(&state->lock);
+    int counter = 0;
+    int flag = 0; // 0 if under, 1 if equal or over
+    int firstFreeSlot = -1;
+    for(int i = 0; i < MAX_ESTAFETAS + MAX_UNASSIGNED; i++) {
+        if(state->requests[i].inUse == 1 && state->requests[i].status == UNASSIGNED){
+            counter++;
+        }
+        else if(state->requests[i].inUse == 0 && firstFreeSlot == -1) {
+            firstFreeSlot = i;
+        }
+        if(counter >= MAX_UNASSIGNED) {
+            flag = 1;
+        }
+    }
+    
+    if(flag == 1) {
+        printf("Request %d discarded: %s -> %s, %.1f kg | Number of unassigned requests has been exceeded (%d/%d)\n", id, origin, destination, weight, counter, MAX_UNASSIGNED);
+        pthread_mutex_unlock(&state->lock);
+        return;
+    }
+
+    state->requests[firstFreeSlot].inUse = 1;
+    state->requests[firstFreeSlot].status = UNASSIGNED;
+    state->requests[firstFreeSlot].deadline = time(NULL) + state->acceptanceWindow;
+    state->requests[firstFreeSlot].courierIdx = -1;
+    state->requests[firstFreeSlot].requestId = id;
+    state->requests[firstFreeSlot].weight = weight;
+    state->requests[firstFreeSlot].price = price;
+    state->requests[firstFreeSlot].timestamp = time(NULL);
+    memcpy(state->requests[firstFreeSlot].origin, origin,  MAX_ORIGIN_DEST);
+    memcpy(state->requests[firstFreeSlot].destination, destination, MAX_ORIGIN_DEST);
+    
+
+    state->totalReceived++;
+    
+    printf("Request %d received: %s -> %s, %.1f kg | calculated price: %f & distance: %f\n", id, origin, destination, weight, price, distance);
+
+    announceReqToFreeCouriers(state, firstFreeSlot);
+
+    pthread_cond_signal(&state->windowCond);
+
+    pthread_mutex_unlock(&state->lock);    
+}
+
+void handleAccept(central_state_t* state, int courierIdx, int requestId){
+
+}
+
+void *courierThread(void* arg){
+    courier_arg_t* pkg = (courier_arg_t*) arg;
+    central_state_t* state = pkg->state;
+    char c2e[PIPE_NAME_SIZE];
+    char e2c[PIPE_NAME_SIZE];
+    strncpy(c2e, pkg->c2e, PIPE_NAME_SIZE);
+
+    
+
+    int slotIdx = pkg->slotIdx;
+    free(pkg);
+
+    if(slotIdx >= 0) {
+        pthread_mutex_lock(&state->lock);
+        state->couriers[slotIdx].threadTid = pthread_self();
+        strncpy(e2c, state->couriers[slotIdx].pipeEstafetatoCentral, PIPE_NAME_SIZE);
+        pthread_mutex_unlock(&state->lock);
+    }
+
+    int c2eFd = -1, e2cFd = -1;
+    int ok = 1;
+
+    c2eFd = open(c2e, O_WRONLY); 
+    if(c2eFd < 0) ok = 0;
+
+    msg_resposta_t response;
+    strncpy(response.type, MSG_TYPE_RESPONSE, TYPE_HEADER_SIZE);
+    if(ok && slotIdx < 0){
+        ok = 0;
+        response.code = RESP_REJECTED;
+        switch (slotIdx) {
+            case REG_REJ_SHUTDOWN:
+                snprintf(response.message, MESSAGE_MAX_SIZE, "Registration rejected: system shutting down.");
+                break;  
+            case REG_REJ_MAX_CAP:
+                snprintf(response.message, MESSAGE_MAX_SIZE, "Registration rejected: maximum capacity");
+                break;
+            case REG_REJ_DUPLICATE:
+                snprintf(response.message, MESSAGE_MAX_SIZE, "Registration rejected: name already in use.");
+                break;
+        }
+        write(c2eFd, &response, sizeof(response));
+    }
+    else if (ok){
+        response.code = RESP_OK;
+        write(c2eFd, &response, sizeof(response));
+
+        e2cFd = open(e2c, O_RDONLY);
+        if (e2cFd < 0) ok = 0;
+    }
+
+    if(ok) {
+        pthread_mutex_lock(&state->lock);
+        state->couriers[slotIdx].fromCourierFd = e2cFd; 
+        state->couriers[slotIdx].toCourierFd = c2eFd;
+        announceAllReqToCour(state, slotIdx);
+        printf("courier %d registered\n", slotIdx);
+        pthread_mutex_unlock(&state->lock);
+    }
+
+    // cleanup
+    pthread_mutex_lock(&state->lock);
+    if(slotIdx >= 0) {
+        estafeta_t* courier = &state->couriers[slotIdx];
+        // take slot out of use -> no other thread writes to an fd about to be closed
+        courier->isActive = 0;
+        courier->busyReqIdx = -1;
+        courier->toCourierFd = -1;
+        courier->fromCourierFd = -1;
+        unlink(courier->pipeCentraltoEstafeta);
+        unlink(courier->pipeEstafetatoCentral);
+    }
+
+    if(c2eFd >= 0) close(c2eFd);
+    if(e2cFd >= 0) close(e2cFd);
+
+    state->activeCourierThreads--;
+    pthread_cond_signal(&state->couriersDoneCond); // main waiting for 0 at shutdown
+    pthread_mutex_unlock(&state->lock);
+
+    return NULL;
+    
 }
 
 void handleRegistration(central_state_t* state, msg_registro_estafeta_t* message) {
-    (void)state;   // TODO 5.1
-    (void)message;
-}
+    // precaution to have strings null terminated
+    message->name[COURIER_MAX_NAME_SIZE - 1] = '\0';
+    message->pipeCentraltoEstafeta[PIPE_NAME_SIZE - 1] = '\0';
+    message->pipeEstafetatoCentral[PIPE_NAME_SIZE - 1] = '\0';
 
-// === THREADS ===
-// reads the shutdown flag under the lock, inspired by lab6 Ex1/Ex4 pattern
-bool shouldStop(central_state_t* state) {
     pthread_mutex_lock(&state->lock);
-    int stop = state->shuttingDown;
+
+    int duplicate = 0;
+    int activeCouriersCounter = 0;
+    int firstFreeSlot = -1;
+
+    // check for name duplicities
+    for(int i = 0; i < MAX_ESTAFETAS; i++) {
+        // reject same name couriers
+        if(state->couriers[i].isActive == 1){
+            activeCouriersCounter++;
+            if(strncmp(message->name, state->couriers[i].name, COURIER_MAX_NAME_SIZE) == 0){
+                duplicate = 1;
+            }
+        }
+        else if (firstFreeSlot == -1){
+            firstFreeSlot = i;
+        }
+    }
+    // error decision
+    int slot;
+    if(state->shuttingDown) {
+        slot = REG_REJ_SHUTDOWN;
+        printf("[Error]: Registration of \"%s\" rejected: system shutting down.\n", message->name);
+    }
+    else if(duplicate) {
+        slot = REG_REJ_DUPLICATE;
+        printf("[Error]: Registration of \"%s\" rejected: name already in use.\n", message->name);
+    }
+    else if(activeCouriersCounter >= state->maxEstafetas || firstFreeSlot == -1) {
+        slot = REG_REJ_MAX_CAP;
+        printf("[Error]: Registration of \"%s\" rejected: maximum capacity (%d/%d).\n", message->name, activeCouriersCounter, state->maxEstafetas);
+    }
+    // no errors -> reserve
+    else {
+        slot = firstFreeSlot;
+        estafeta_t* courier = &state->couriers[slot];
+        courier->id = slot;
+        courier->completedCount = 0;
+        courier->totalEarned = 0;
+        courier->fromCourierFd = -1;
+        courier->toCourierFd = -1;
+        courier->busyReqIdx = -1;
+        courier->isActive = 1;
+        memcpy(courier->name, message->name, COURIER_MAX_NAME_SIZE);
+        memcpy(courier->pipeCentraltoEstafeta, message->pipeCentraltoEstafeta, PIPE_NAME_SIZE);
+        memcpy(courier->pipeEstafetatoCentral, message->pipeEstafetatoCentral, PIPE_NAME_SIZE);
+    }
+    
+    // accepted or rejcted - stil lcount
+    state->activeCourierThreads++;
     pthread_mutex_unlock(&state->lock);
-    return stop;
+
+
+    // create the detached worker thread for a courier
+    int failed = 0;
+    pthread_t courierThreadTid;
+    pthread_attr_t attr;
+    courier_arg_t* courPkg = NULL;
+
+    int err = pthread_attr_init(&attr);
+    if(err != 0) {
+        failed = 1;
+    }
+    else {
+        err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if(err != 0){
+            failed = 1;
+        }
+        else {
+            courPkg = malloc(sizeof(courier_arg_t));
+            if (courPkg == NULL) {
+                failed = 1;
+            }
+            else {
+                courPkg->state = state;
+                courPkg->slotIdx = slot;
+                memcpy(courPkg->c2e, message->pipeCentraltoEstafeta, PIPE_NAME_SIZE);
+                err = pthread_create(&courierThreadTid, &attr, courierThread, courPkg);
+                if(err != 0) {
+                    failed = 1;
+                }
+                // success - courPkg now belongs to the courier thread
+            }
+            
+        }
+        pthread_attr_destroy(&attr);
+    }
+    if(failed == 1){
+        printf("[Error]: Creating courier thread for \"%s\" failed: %d\n", message->name, err);
+        free(courPkg);
+        pthread_mutex_lock(&state->lock);
+        if(slot >= 0) {
+            state->couriers[slot].isActive = 0; // slot release
+        }
+        state->activeCourierThreads--;
+        pthread_cond_signal(&state->couriersDoneCond);
+        pthread_mutex_unlock(&state->lock);
+    }
 }
 
 // worker function that reads central pipe
 void* centralPipeReaderThread(void* arg) {
-    central_state_t *state = (central_state_t *)arg;
+    central_state_t* state = (central_state_t*)arg;
 
     while(!shouldStop(state)) {
         // read the header - blocks until a message arrives
@@ -434,6 +749,50 @@ void* centralPipeReaderThread(void* arg) {
     return NULL;
 }
 
+// worker function that works as a timer for requests
+void *windowTimerThread(void* arg) {
+    central_state_t* state = (central_state_t*) arg;
+    
+    pthread_mutex_lock(&state->lock);
+    while(!state->shuttingDown) {
+        time_t now = time(NULL);
+        time_t soonest = LONG_MAX;
+
+        for(int i = 0; i < MAX_ESTAFETAS + MAX_UNASSIGNED; i++) {
+            request_t* req = &state->requests[i]; 
+            if(req->status == UNASSIGNED && req->inUse == 1){
+                // filter expried
+                if(req->deadline <= now) {
+                    req->status = EXPIRED;
+                    state->totalExpired++;
+                    printf("request %d expired\n", req->requestId);
+                    req->inUse = 0;
+                }
+                // from the non-expired, find the soonest deadline
+                else if(req->deadline < soonest && req->inUse == 1){
+                    soonest = req->deadline;
+                }
+            }
+        }
+        // if there arent any unassigned requests at the moment
+        if(soonest == LONG_MAX){
+            // then wait until smth about a request changes
+            pthread_cond_wait(&state->windowCond, &state->lock);
+        }
+
+        // if there are some unassigned requests -> soonest found something smaller than LONG_MAX
+        else{
+            struct timespec ts;
+            ts.tv_sec = soonest;
+            ts.tv_nsec = 0;
+            
+            // then wait until either smth about a request changes or the deadline runs out for the soonest request
+            pthread_cond_timedwait(&state->windowCond, &state->lock, &ts);
+        }
+    }
+    pthread_mutex_unlock(&state->lock);
+    return NULL;
+}
 
 // === PRINT ===
 void printStats(const central_state_t* state) {
@@ -446,7 +805,7 @@ void printStats(const central_state_t* state) {
     printf("Total value completed: %f\n", state->totalValueCompleted);
 }
 
-int main(int argc, char *argv[]) {
+int main(int argc, char* argv[]) {
     setupSignalHandlers();
 
     if(isAlreadyRunning()) {
@@ -478,6 +837,12 @@ int main(int argc, char *argv[]) {
     int returnCode = pthread_create(&state.centralPipeReaderTid, NULL, centralPipeReaderThread, &state);
     if(returnCode != 0) {
         printf("[Error]: Creating central pipe reader thread failed: %d\n", returnCode);
+        cleanupAndExit(1, &state);
+    }
+
+    returnCode = pthread_create(&state.timerTid, NULL, windowTimerThread, &state);
+    if(returnCode != 0){
+        printf("[Error]: Creating timer thread failed: %d\n", returnCode);
         cleanupAndExit(1, &state);
     }
 
@@ -515,34 +880,19 @@ int main(int argc, char *argv[]) {
                 continue;
             }
 
-            char toSend[128];
-            snprintf(toSend, sizeof(toSend), "%s %s %f\n", origin, destination, weight);
-
-            if(write(state.toTarifFd, toSend, strlen(toSend)) < 0) {
-                printf("Writing to tarifador pipe failed\n");
+            double distance;
+            double price;
+            if(!priceRequest(&state, origin, destination, &weight, &distance, &price)){
                 continue;
             }
-
-            // read the response and capture number of bytes read for manual null termination
-            char toRead[256];
-            ssize_t bytesRead = read(state.fromTarifFd, toRead, sizeof(toRead) - 1);
-            if(bytesRead <= 0) {
-                printf("Reading from tarifador pipe failed\n");
-                continue;
-            }
-            toRead[bytesRead] = '\0';
-            
-            float distance;
-            float valueEuros;
-            if(sscanf(toRead, "%f %f", &distance, &valueEuros) == 2) {
-                printf("Calculated distance: %f\nCalculated value in Euros: %f\n", distance, valueEuros);
-                state.totalReceived++;
-            }
+            printf("Calculated distance: %f\nCalculated value in Euros: %f\n", distance, price);
         }
 
         else if(strcmp(command, "stats") == 0){
             if(validateNoArgCmd(lineBuf)) {
+                pthread_mutex_lock(&state.lock);
                 printStats(&state);
+                pthread_mutex_unlock(&state.lock);
             }
             else {
                 printf("[Error]: stats command accepts no arguments. Try again\n");
@@ -562,7 +912,23 @@ int main(int argc, char *argv[]) {
 
         else if(strcmp(command, "requests") == 0) {
             if(validateNoArgCmd(lineBuf)) {
-                printf("No active requests\n");
+                pthread_mutex_lock(&state.lock);
+                printf("All requests:\n");
+                for(int i = 0; i < MAX_ESTAFETAS + MAX_UNASSIGNED; i++) {
+                    request_t* req = &state.requests[i];
+                    if(req->inUse == 0) {
+                        continue;
+                    } 
+
+                    if(req->status == UNASSIGNED) {
+                        printf("UNASSIGNED | Idx: %d | Origin: %s | Destination: %s | Value: %f | Time left: %ld\n", req->requestId, req->origin, req->destination, req->price, req->deadline - time(NULL));
+                    }
+
+                    else {
+                        printf("IN PROGRESS | Idx: %d | Courier: %s | Origin: %s | Destination: %s | Value: %f\n", req->requestId, state.couriers[req->courierIdx].name, req->origin, req->destination, req->price);
+                    }
+                }
+                pthread_mutex_unlock(&state.lock);
             }
             else {
                 printf("[Error]: requests command accepts no arguments. Try again\n");
@@ -571,7 +937,22 @@ int main(int argc, char *argv[]) {
 
         else if(strcmp(command, "couriers") == 0) {
             if(validateNoArgCmd(lineBuf)) {
-                printf("No connected couriers\n");
+                pthread_mutex_lock(&state.lock);
+                printf("All courier slots:\n");
+                for(int i = 0; i < MAX_ESTAFETAS; i++) {
+                    estafeta_t* cr = &state.couriers[i]; 
+                    if(!cr->isActive){
+                        continue;
+                    }
+                    if(cr->busyReqIdx == -1) {
+                        printf("Idx: %d | Name: %s | Is Active: %d | Completed Count: %d | Total Earned: %f | Free: Yes\n", cr->id, cr->name, cr->isActive, cr->completedCount, cr->totalEarned);
+                    }
+                    else {
+                        printf("Idx: %d | Name: %s | Is Active: %d | Completed Count: %d | Total Earned: %f | Busy with Request ID: %d\n", cr->id, cr->name, cr->isActive, cr->completedCount, cr->totalEarned, state.requests[cr->busyReqIdx].requestId);
+                    }
+                }
+                pthread_mutex_unlock(&state.lock);
+
             }
             else {
                 printf("[Error]: couriers command accepts no arguments. Try again\n");
@@ -590,7 +971,10 @@ int main(int argc, char *argv[]) {
 
             int output = -1;
             if(validateAndConvertTxtToPosNum(arg, &output)) {
+                pthread_mutex_lock(&state.lock);
                 state.acceptanceWindow = output;
+                pthread_mutex_unlock(&state.lock);
+
                 printf("Window command processed, acceptance window has been changed to %d seconds\n", output);
             }
             else {
@@ -610,10 +994,11 @@ int main(int argc, char *argv[]) {
     state.shuttingDown = 1;
     pthread_cond_broadcast(&state.windowCond); // for the timer thread
     pthread_mutex_unlock(&state.lock);
-
+    
     // central pipe worker can be stuck on read -> so send SIGUSR1 signal to wake it up -> interrupt -> checks shuttingDown -> returns
     pthread_kill(state.centralPipeReaderTid, SIGUSR1);
     pthread_join(state.centralPipeReaderTid, NULL);
+    pthread_join(state.timerTid, NULL);
     close(state.centralPipeFd); // cleanupAndExit unlinks it
 
     // closing the tarif pipe resulting in tarifador stdin getting an EOF 
@@ -623,8 +1008,17 @@ int main(int argc, char *argv[]) {
 
     // wait until tarifador subprocess dies - prevention of creating a zombie process
     // kernel cleanup closes fromTarifFd write end on tarifador side
-    waitpid(state.tarifPid, NULL, 0);
+    while(1){
+        int code = waitpid(state.tarifPid, NULL, 0);
+        if(!(code == -1 && errno == EINTR)){
+            break;
+        }
+    }
 
+    pthread_mutex_destroy(&state.lock);
+    pthread_mutex_destroy(&state.tarifLock);
+    pthread_cond_destroy(&state.windowCond);
+    pthread_cond_destroy(&state.couriersDoneCond);
 
     cleanupAndExit(0, &state);
     return 0;

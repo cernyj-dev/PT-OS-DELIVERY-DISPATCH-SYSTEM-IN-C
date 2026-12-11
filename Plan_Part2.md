@@ -298,7 +298,7 @@ then the rest" safe with many writers and one reader.
      `deadline = now + acceptanceWindow` (**[rule]** the window is read *now*, so `window
      <n>` only affects later requests, as the statement says), `courierIdx = -1`;
      `totalReceived++`; print "request received and priced";
-   - `announceToFreeCouriers` (4.11);
+   - `announceReqToFreeCouriers` (4.11);
    - `pthread_cond_signal(&windowCond)`: there may be a new nearest deadline.
 4. Unlock.
 
@@ -358,10 +358,10 @@ The order is what makes it correct. Each step says why it is in that position.
    and exit.
 9. Destroy mutexes/condvars, then `cleanupAndExit(0)` (lock file).
 
-## 4.11 `announceToFreeCouriers(state, reqIdx)` and `announceAllTo(state, courierIdx)` (new)
+## 4.11 `announceReqToFreeCouriers(state, reqIdx)` and `announceAllReqToCour(state, courierIdx)` (new)
 
 Called with `state.lock` **held**. Build one `msg_anuncio_t` (`memset` first, Notes 6.2
-padding) with `time_left = deadline - now`, and `write` it to the c2e fd of every active,
+padding) with `timeLeft = deadline - now`, and `write` it to the c2e fd of every active,
 free courier. The second variant sends every unassigned, unexpired request to one courier;
 it is used right after a registration ("a estafeta that connects receives the requests
 that are unassigned and still within their window").
@@ -432,7 +432,7 @@ open c2e O_RDONLY       ── blocks until ──  courier thread: open c2e O_W
 read resposta (OK / rejected + reason) ◀──  write resposta OK
   rejected -> unlink FIFOs, exit
 open e2c O_WRONLY       ── blocks until ──  courier thread: open e2c O_RDONLY
-                                           lock; announceAllTo(this courier); unlock
+                                           lock; announceAllReqToCour(this courier); unlock
 start reader thread, command loop          loop: read e2c
 ```
 
@@ -448,7 +448,7 @@ nothing.
 **[trap]** For EOF to arrive, nobody else may hold a write end of that FIFO. The central
 must never open e2c for writing, and the estafeta must never open c2e for writing.
 
-## 5.3 `handleAccept(state, courierIdx, request_id)` (new), in a courier thread
+## 5.3 `handleAccept(state, courierIdx, requestId)` (new), in a courier thread
 
 Everything below happens with `state.lock` held: that single critical section is the
 whole "guarantees on assignment" section of the statement.

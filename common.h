@@ -8,8 +8,10 @@
 #define TYPE_HEADER_SIZE 12
 #define BODY_PAYLOAD_SIZE 50
 #define MAX_ORIGIN_DEST 16 // +1 for \0
+#define COURIER_MAX_NAME_SIZE 30
 #define PIPE_NAME_SIZE 64
 #define CENTRAL_PIPE_NAME_SIZE 256
+#define MESSAGE_MAX_SIZE 256
 
 // pipes
 #define ENV_CENTRAL_PIPE "CENTRAL_PIPE"
@@ -42,7 +44,7 @@ typedef struct {
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "RegistoEst" = MSG_TYPE_RIDER_REGISTRATION
     int estafeta_pid;
-    char name[30];
+    char name[COURIER_MAX_NAME_SIZE];
     char pipeCentraltoEstafeta[PIPE_NAME_SIZE];
     char pipeEstafetatoCentral[PIPE_NAME_SIZE];
 } msg_registro_estafeta_t;
@@ -50,18 +52,18 @@ typedef struct {
 // [comms] central -> estafeta - announcement/broadcast
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "anuncio" = MSG_TYPE_ANNOUNCEMENT
-    int request_id;
+    int requestId;
     char origin[MAX_ORIGIN_DEST];
     char destination[MAX_ORIGIN_DEST];
     double weight;
     double price;
-    int time_left;
+    int timeLeft;
 } msg_anuncio_t;
 
 // [comms] estafeta -> central - to accept broadcasted request ... accept <id> 
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "aceitar" = MSG_TYPE_RIDER_ACCEPTS
-    int request_id;
+    int requestId;
 } msg_accept_t;
 
 // [comms] estafeta -> central - to send cmds (w/o parametres) like delivered / status / earnings / quit
@@ -93,7 +95,7 @@ enum EstResp {
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "resposta" = MSG_TYPE_RESPONSE
     enum EstResp code;
-    char message[256];
+    char message[MESSAGE_MAX_SIZE];
 } msg_resposta_t;
 
 #endif /* COMMON_H */

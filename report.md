@@ -38,12 +38,12 @@ typedef struct {
 // [comms] central -> estafeta - announcement/broadcast
 typedef struct {
     char type[TYPE_HEADER_SIZE]; // "anuncio" = MSG_TYPE_ANNOUNCEMENT
-    int request_id;
+    int requestId;
     char origin[MAX_ORIGIN_DEST];
     char destination[MAX_ORIGIN_DEST];
     double weight;
     double price;
-    int time_left;
+    int timeLeft;
 } msg_anuncio_t;
 ```
 
@@ -64,7 +64,7 @@ if (strcmp(header.type, MSG_TYPE_ANNOUNCEMENT) == 0) {
 
 For communication going into `CENTRAL_PIPE`, there are two structs. The first one is `msg_gerador_t` with type `"pedido"` and `char body[50]`, which is the mandatory struct from the assignment carrying `<id> <origin> <destination> <weight>` as a space-separated string. The second one is `msg_registro_estafeta_t` with type `"RegistoEst"`, which a new rider sends when logging in. Its payload has `estafeta_id`, `name[30]`, and the two FIFO names (`pipeCentraltoEstafeta` and `pipeEstafetatoCentral`) so `central` knows which dedicated pipes to open for that rider.
 
-Once a rider is registered, communication moves to those two dedicated pipes. When `central` announces a request to free riders on `pipeCentraltoEstafeta`, it sends `msg_anuncio_t` (type `"anuncio"`), which carries `request_id`, `origin`, `destination`, `weight`, `price`, and `time_left`. On the other pipe (`pipeEstafetatoCentral`), if the rider types `accept <id>`, `estafeta` sends `msg_accept_t` (type `"aceitar"`), where the payload is just `int request_id` since `central` already knows which rider owns that dedicated pipe. If the rider types a command without parameters (`delivered`, `status`, `earnings`, or `quit`), `estafeta` sends `msg_cmd_estafeta_t` (type `"comando"`) containing `enum EstCmd command` and `int estafeta_id`. Finally, to reply to any command or to warn riders on shutdown, `central` sends `msg_resposta_t` (type `"resposta"`), which has an `int success` flag and `char message[256]` with the text that `estafeta` prints to the terminal.
+Once a rider is registered, communication moves to those two dedicated pipes. When `central` announces a request to free riders on `pipeCentraltoEstafeta`, it sends `msg_anuncio_t` (type `"anuncio"`), which carries `requestId`, `origin`, `destination`, `weight`, `price`, and `timeLeft`. On the other pipe (`pipeEstafetatoCentral`), if the rider types `accept <id>`, `estafeta` sends `msg_accept_t` (type `"aceitar"`), where the payload is just `int requestId` since `central` already knows which rider owns that dedicated pipe. If the rider types a command without parameters (`delivered`, `status`, `earnings`, or `quit`), `estafeta` sends `msg_cmd_estafeta_t` (type `"comando"`) containing `enum EstCmd command` and `int estafeta_id`. Finally, to reply to any command or to warn riders on shutdown, `central` sends `msg_resposta_t` (type `"resposta"`), which has an `int success` flag and `char message[256]` with the text that `estafeta` prints to the terminal.
 
 ## 3. Technical Decisions and Progression of Implementation
 
