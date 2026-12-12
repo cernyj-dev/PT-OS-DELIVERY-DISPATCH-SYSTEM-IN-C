@@ -49,7 +49,7 @@ enum Status {
 
 // request struct to track its properties
 typedef struct {
-    int requestId;
+    int requestId; // 
     char origin[MAX_ORIGIN_DEST];
     char destination[MAX_ORIGIN_DEST];
     double weight;

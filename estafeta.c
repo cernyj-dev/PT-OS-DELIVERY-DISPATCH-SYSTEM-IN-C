@@ -87,13 +87,6 @@ bool validateNoArgCmd(char* lineBuf) {
 }
 
 // === FLAGS (shared between main and reader) ===
-bool readerShouldStop(estafeta_state_t* state) {
-    pthread_mutex_lock(&state->lock);
-    bool stop = state->stopping;
-    pthread_mutex_unlock(&state->lock);
-    return stop;
-}
-
 bool isCentralGone(estafeta_state_t* state) {
     pthread_mutex_lock(&state->lock);
     bool gone = state->centralGone;
@@ -156,7 +149,7 @@ void registerToCentral(estafeta_state_t* state) {
         }
         cleanupAndExit(1, state);
     }
-    // back to normal blocking writes
+    // back to normal blocking writes - opened initially on non-blocking to return right away if it didnt exist
     int flags = fcntl(state->settings.centralFd, F_GETFL);
     fcntl(state->settings.centralFd, F_SETFL, flags & ~O_NONBLOCK);
 
@@ -237,16 +230,17 @@ void* centralReaderThread(void* arg) {
     int inPipefd = state->settings.inPipeFd;
     bool centralEnded = false;
 
-    while(!readerShouldStop(state)) {
+    // runs until EOF: even when we are leaving, the centrals last reply is still in the pipe -> read them all, the central closes c2e after our quit -> EOF
+    while(true) {
         msg_header_t hdr;
         ssize_t bytesRead = read(inPipefd, &hdr, sizeof(hdr));
-        // EOF -> no writer on c2e anymore -> the central is gone
+        // EOF -> no writer on c2e anymore -> the central is gone (or done with us after quit)
         if(bytesRead == 0) {
             centralEnded = true;
             break;
         }
         if(bytesRead < 0) {
-            // EINTR = woken up by SIGUSR1 from main: go check stopping
+            // EINTR = a signal arrived, just read again
             if(errno == EINTR) {
                 continue;
             }
@@ -289,6 +283,7 @@ void* centralReaderThread(void* arg) {
     // ended on our own (not because main asked) -> tell main to leave
     if(centralEnded) {
         pthread_mutex_lock(&state->lock);
+        // planned stop? If not, central is terminating -> wake up main with SIGUSR1
         if(!state->stopping) {
             printf("Central terminated. Exiting...\n");
             state->centralGone = 1;
@@ -405,10 +400,9 @@ int main(int argc, char* argv[]) {
     close(state.settings.outPipeFd);
     state.settings.outPipeFd = -1;
 
-    // stop the reader and wait for it 
+    // wait for the reader: it prints the last replies and ends on EOF stopping = 1 -> the reader knows the EOF is our own leaving, not the central dying
     pthread_mutex_lock(&state.lock);
     state.stopping = 1;
-    pthread_kill(state.readerTid, SIGUSR1); // joinable and not joined yet -> tid still valid
     pthread_mutex_unlock(&state.lock);
     pthread_join(state.readerTid, NULL);
 

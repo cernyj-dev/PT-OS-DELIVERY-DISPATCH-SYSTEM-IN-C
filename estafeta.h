@@ -25,7 +25,7 @@ typedef struct {
 
     // threads
     pthread_mutex_t lock; // protects the two flags below
-    int stopping; // main -> reader: we are leaving, stop reading
+    int stopping; // main -> reader: we are leaving, the coming EOF is expected (not the central dying)
     int centralGone; // reader -> main: central terminated, leave
     pthread_t mainTid, readerTid; // for waking each other up with SIGUSR1
 } estafeta_state_t;
