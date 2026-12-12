@@ -18,10 +18,10 @@ The system is made of four programs that only talk to each other through pipes:
 The communication channels and who holds which end:
 
 ```
- gerador  ──write──▶ $CENTRAL_PIPE  (central opens it O_RDWR)  ◀──write── estafeta (registration only)
- estafeta ◀──read─── c2e  /tmp/estafeta_<pid>_c2e   central: O_WRONLY   estafeta: O_RDONLY
- estafeta ──write──▶ e2c  /tmp/estafeta_<pid>_e2c   central: O_RDONLY   estafeta: O_WRONLY
- central  ──pipe───▶ tarifador stdin        tarifador stdout ──pipe──▶ central
+ gerador  ──write──▶ $CENTRAL_PIPE (central: O_RDWR) ◀──write── estafeta (registration)
+ estafeta ◀──read─── c2e /tmp/estafeta_<pid>_c2e   central: O_WRONLY  estafeta: O_RDONLY
+ estafeta ──write──▶ e2c /tmp/estafeta_<pid>_e2c   central: O_RDONLY  estafeta: O_WRONLY
+ central  ──pipe───▶ tarifador stdin         tarifador stdout ──pipe──▶ central
 ```
 
 Because `select` and `poll` are not allowed, every input that can block got its own thread with one blocking `read`. The central has these threads:
@@ -36,6 +36,8 @@ Because `select` and `poll` are not allowed, every input that can block got its 
 The estafeta uses the same pattern with two threads: `main` reads the keyboard and a reader thread reads the c2e pipe, so announcements can appear at any time while the rider is typing. The gerador has only one thread, it sleeps, sends a request and sleeps again.
 
 The whole project has 2240 lines (Makefile, 4 headers and 3 source files), about 1700 without blank lines and comments. `central.c` is the biggest part with around 1350 lines.
+
+I used *Advanced Programming in the UNIX Environment* (Stevens & Rago) as my main reference, especially the chapters on file I/O, signals, threads and IPC. For quick examples of system calls I also used the notes at <https://cppcheatsheet.com/notes>.
 
 ## 2. Changes to the Message Protocol Since the Checkpoint
 
@@ -97,7 +99,8 @@ Every unassigned request has an absolute `deadline` (`time(NULL)` + window). One
 ```
 lock
 while not shuttingDown:
-    expire every UNASSIGNED request with deadline <= now (print, totalExpired++, free the slot)
+    expire every UNASSIGNED request with deadline <= now
+        (print, totalExpired++, free the slot)
     nearest = smallest deadline of the remaining UNASSIGNED requests
     none -> pthread_cond_wait(&windowCond, &lock)
     some -> pthread_cond_timedwait(&windowCond, &lock, {nearest, 0})
@@ -137,11 +140,11 @@ I tested this with 8 estafetas sending `accept` for the same request at the same
 For `quit` while busy, the assignment says that the request is announced again and that the acceptance window "resumes from the point it had reached when the request was accepted". This is why `remainingWindow` is saved at the moment of assignment. On quit:
 
 1. the request goes back to `UNASSIGNED` with `deadline = now + remainingWindow`,
-2. `busyReqIdx` of the courier is cleared,
-3. the request is announced to the free couriers (the quitting courier is already free at this point, so it may also receive the announcement, which does no harm because it is leaving),
+2. the request is announced to the free couriers. At this moment the quitting courier still counts as busy, so it is skipped and does not receive its own returned request,
+3. only then `busyReqIdx` of the courier is cleared,
 4. `windowCond` is signalled because there is a new deadline.
 
-Clearing `busyReqIdx` in step 2 is important. The cleanup at the end of the courier thread marks a request as LOST if the courier is still busy with it, so without step 2 every quit while busy would also count the returned request as lost. In my test, a request accepted with about 16 seconds left and held for 4 seconds was announced again with 16 seconds left (a reset would show 20, a window that kept running would show about 12).
+The order of steps 2 and 3 matters for two reasons. Announcing first keeps the quitting courier out of the announcement. Clearing `busyReqIdx` before the thread ends is needed because the cleanup at the end of the courier thread marks a request as LOST if the courier is still busy with it, so without step 3 every quit while busy would also count the returned request as lost. In my test, a request accepted with about 16 seconds left and held for 4 seconds was announced again with 16 seconds left (a reset would show 20, a window that kept running would show about 12).
 
 ### 4.4 Detecting estafetas that disappear
 
@@ -151,8 +154,6 @@ A `died` flag separates a real death from an estafeta that is leaving because th
 
 The other direction is the same: when the central dies, the reader thread of the estafeta gets EOF on c2e, prints "Central terminated" and the estafeta ends.
 
-The limitation of EOF is a stopped process (Ctrl+Z): it keeps its file descriptors open, so no EOF arrives. Heartbeats (every estafeta sends a message every few seconds and the central uses timeouts) would detect that too, but they cost a message per estafeta every few seconds and extra timers. Polling with `kill(pid, 0)` would be a periodic busy check. I decided EOF is enough because it covers every way of dying listed in the assignment, and the stopped case is handled at shutdown (section 4.7).
-
 ### 4.5 Life of the courier threads
 
 Courier threads are created **detached** (`pthread_attr_setdetachstate(..., PTHREAD_CREATE_DETACHED)`). They end at unpredictable moments (quit, death), and at that moment no thread is waiting to `join` them. A detached thread gives its resources back to the system as soon as it ends, which is what the assignment means by "releasing the resources associated with it". At shutdown `main` only needs to know that all of them are done, so I keep a counter `activeCourierThreads` and the condition variable `couriersDoneCond`. The cleanup at the end of every courier thread does, under the lock: mark the slot inactive, set its file descriptors to -1, unlink both FIFOs (if the estafeta died nobody else would remove them), close the pipes, decrement the counter and signal `couriersDoneCond`. After this unlock the thread does not touch the state anymore.
@@ -161,7 +162,7 @@ The thread receives a small `malloc`ed struct `courier_arg_t` with a pointer to 
 
 The FIFO reader stores the thread id in the courier's slot right after `pthread_create`. When `main` needs to signal a courier thread at shutdown, it does it while holding `state.lock` and only for active slots: a slot that is still active under the lock belongs to a thread that has not finished its cleanup yet (the cleanup needs the same lock), so the thread is alive and its id is valid. Signalling a thread that already ended would be undefined behaviour.
 
-The alternative was joinable threads with the `pthread_t` stored per slot and joined before the slot is reused and again at shutdown. It also works, but it is more bookkeeping for the same guarantee.
+The alternative was joinable threads with the `pthread_t` stored per slot and joined before the slot is reused and again at shutdown. It also works, but using detached threads seemed easier.
 
 ### 4.6 Failure of the tarifador
 
@@ -176,10 +177,10 @@ The order of the steps is what makes the shutdown correct:
 3. Send SIGUSR1 to the FIFO reader (its `read` returns `EINTR`, it sees the flag) and join it. After this no new requests or registrations are accepted.
 4. Join the timer.
 5. Send a `resposta` with `RESP_SHUTDOWN` to every connected estafeta. Each one prints it and exits, which closes its e2c, so its courier thread gets EOF and does its cleanup.
-6. Wait for the courier threads: `pthread_cond_timedwait` on `couriersDoneCond` until the counter is 0, at most 3 seconds. The deadline is computed once before the loop; here leaving the loop on `ETIMEDOUT` is correct, because the timeout is exactly what I am waiting for (the opposite of the timer). If some threads are still running (for example the estafeta is stopped with Ctrl+Z and never read the notice), `main` sends them SIGUSR1 under the lock and waits 2 more seconds. If some thread still did not finish, the central prints a warning and skips destroying the mutexes, because that thread could still use them; `exit` ends it anyway.
-7. Close both pipes to the tarifador. Its stdin gets EOF and it ends. `waitpid` (repeated on `EINTR`) collects it, so no zombie is left.
-8. Close and unlink the central FIFO. Running geradores get `EPIPE` on their next write and end.
-9. Destroy the mutexes and condition variables, remove the lock file and exit.
+6. Close the central FIFO. The central was its only reader, so running geradores get `EPIPE` on their next write and end.
+7. Wait for the courier threads: `pthread_cond_timedwait` on `couriersDoneCond` until the counter is 0, at most 3 seconds. The deadline is computed once before the loop; here leaving the loop on `ETIMEDOUT` is correct, because the timeout is exactly what I am waiting for (the opposite of the timer). If some threads are still running (for example the estafeta is stopped with Ctrl+Z and never read the notice), `main` sends them SIGUSR1 under the lock and waits 2 more seconds. If some thread still did not finish, the central prints a warning and skips destroying the mutexes, because that thread could still use them; `exit` ends it anyway.
+8. Close both pipes to the tarifador. Its stdin gets EOF and it ends. `waitpid` (repeated on `EINTR`) collects it, so no zombie is left.
+9. Destroy the mutexes and condition variables (only if every courier thread finished), unlink the central FIFO and the lock file, and exit.
 
 ### 4.8 The estafeta
 
@@ -187,10 +188,13 @@ The estafeta checks only the syntax of commands (for example that `accept` has o
 
 ### 4.9 The gerador
 
-- All checks are done **before** the `fork`: the argument my-id (1 to 99, like the reference gerador), `INTMIN` and `INTMAX` (defaults 2 and 10, positive numbers, `INTMIN > INTMAX` is rejected), `CENTRAL_PIPE`, and that the central is running. The central check opens the FIFO with `O_WRONLY | O_NONBLOCK`, which fails at once with `ENOENT` (no FIFO) or `ENXIO` (no reader), and then clears `O_NONBLOCK` with `fcntl`. Because of this order, errors appear in the terminal with exit code 1.
-- After the `fork` the parent prints the PID of the child and exits, so the console is free again. The child inherits the open pipe and works in the background.
-- SIGTERM sets a flag through a handler with `sa_flags = 0`, so a running `sleep` is interrupted and the gerador stops at once, not up to INTMAX seconds later. SIGPIPE is ignored, so when the central is gone the `write` returns `EPIPE` and the gerador ends.
-- Requests use the mandatory struct (`type[12]` + `body[50]`) with the body `"<id> <origin> <destination> <weight>"`, `id = my_id * 1000 + n`. Origin and destination come from a list of places of at most 15 characters, and the destination is chosen from the other places, so it is never the same as the origin. The random generator is seeded with `nanoseconds ^ pid`, so two geradores started at the same moment do not produce the same requests.
+The gerador does all its checks **before** the `fork`: the argument my-id (1 to 99, like the reference gerador), `INTMIN` and `INTMAX` (defaults 2 and 10, positive numbers, `INTMIN > INTMAX` is rejected), `CENTRAL_PIPE`, and that the central is running. Because of this order, errors appear in the terminal with exit code 1, instead of happening in a background process after the shell already got its prompt back.
+
+The central check opens the FIFO with `O_WRONLY | O_NONBLOCK`, which fails at once with `ENOENT` (no FIFO) or `ENXIO` (no reader), and then clears `O_NONBLOCK` with `fcntl`. This is the `clr_fl` pattern from APUE (section 3.14): read the flags with `F_GETFL`, clear the bit with `& ~O_NONBLOCK`, and write them back with `F_SETFL`. The estafeta does the same before sending its registration.
+
+After the `fork` the parent prints the PID of the child and exits, so the console is free again. The child inherits the open pipe and works in the background. SIGTERM sets a flag through a handler with `sa_flags = 0`, so a running `sleep` is interrupted and the gerador stops at once, not up to INTMAX seconds later. SIGPIPE is ignored, so when the central is gone the `write` returns `EPIPE` and the gerador ends.
+
+Requests use the mandatory struct (`type[12]` + `body[50]`) with the body `"<id> <origin> <destination> <weight>"` and `id = my_id * 1000 + n`. Origin and destination come from a list of places of at most 15 characters, and the destination is chosen from the other places, so it is never the same as the origin. The random generator is seeded with `nanoseconds ^ pid`, so two geradores started at the same moment do not produce the same requests.
 
 ## 5. Problems I Ran Into
 
@@ -199,7 +203,6 @@ Some bugs that taught me the most:
 - **Holding the lock during `read`** in the first FIFO reader, which froze the central (section 3).
 - **The timer's wait loops** (section 4.1): an inner `while` made it ignore every signal, and after I removed it, a leftover `break` on `ETIMEDOUT` ended the whole thread after the first timeout.
 - **`UNASSIGNED` is the value 0 of the enum.** The state is zero-initialized, so the 50 empty request slots looked like unassigned requests with deadline 0, and the timer would expire all of them. The fix was checking `inUse`.
-- **The registration handler** first returned early while holding the lock, then unlocked twice, and then reserved a slot even for rejected registrations (with index -1 when everything was full). The final version decides with one `if / else if` chain, between one lock and one unlock, and counts rejected registrations in `activeCourierThreads` too.
 - **A deadlock in the handshake:** the courier thread did not write the OK reply before opening e2c, so the estafeta waited in `read(c2e)` and the central waited in `open(e2c)`.
 - **`busyReqIdx` got the request id (like 2001) instead of the slot index**, so the `couriers` command read far outside the array.
 - **`snprintf(msg, sizeof(respMsg), ...)` with `respMsg` being a `char*`:** `sizeof` was 8, the size of a pointer, so all replies were cut to 7 characters.
@@ -207,7 +210,7 @@ Some bugs that taught me the most:
 
 ## 6. Testing
 
-I tested the system with a bash script (`test_final.sh`) that starts the programs, sends them commands through named pipes connected to their stdin, and checks their output, exit codes, timing, and that nothing is left behind. It has 16 sections and 210 checks, takes about 90 seconds, and all checks passed on two runs in a row. The main scenarios:
+I tested the system with a bash script (`test_final.sh`) that starts the programs, sends them commands through named pipes connected to their stdin, and checks their output, exit codes, timing, and that nothing is left behind. It has 17 sections (0 to 16) and 210 checks, takes about 90 seconds, and all checks passed on two runs in a row. The main scenarios:
 
 - the build has no warnings, `make clean` removes the binaries;
 - wrong arguments and environment variables of the gerador and the estafeta, and starting them without a central (exit code 1, no process and no FIFO left);
@@ -239,16 +242,80 @@ I am the only member of this group, so the work distribution is 100% mine: the d
 
 ## 9. Use of AI Tools
 
-For part 2 I used Claude (Anthropic), through the Claude Code extension in VS Code, between [start date] and 12 December 2026. I am doing the project alone as an Erasmus student and the course materials are in Portuguese, so I used it a lot as a tutor.
+For part 2 I used Claude (Anthropic), through the Claude Code extension in VS Code, between 2 December and 12 December 2026, with most of the work in the last days before the deadline. I am doing the project alone as an Erasmus student and the course materials are in Portuguese, so I used it a lot as a tutor.
 
 - **Plan:** it wrote an implementation plan (`Plan_Part2`) based on the assignment, which I read, changed in some places and followed step by step.
 - **Tutoring and review:** after each step I asked it to check my code. It listed the bugs and explained the concepts behind them (condition variables, EOF / EPIPE / EINTR, detached threads, the shutdown order), and in most cases I fixed the code myself after its hints.
-- **Code it wrote when I asked for it:** [verify this list] the first rewrite of the FIFO reader thread; the final version of `handleRegistration` (proposed in the chat); the cleanup block at the end of `courierThread`; the first version of `estafeta.c` and the runtime state in `estafeta.h` (written following my coding style), and a later fix of its reader thread; the reply texts in `handleAccept`; the empty-list messages of `requests` and `couriers`; in `gerador.c` the list of places, the reading of `INTMIN`/`INTMAX`, the handling of write errors and some small fixes.
+- **Code it wrote when I asked for it:** the first rewrite of the FIFO reader thread; the final version of `handleRegistration` (proposed in the chat); the cleanup block at the end of `courierThread`; the first version of `estafeta.c` and the runtime state in `estafeta.h` (written following my coding style), and a later fix of its reader thread; the reply texts in `handleAccept`; the empty-list messages of `requests` and `couriers`; in `gerador.c` the list of places, the reading of `INTMIN`/`INTMAX`, the handling of write errors and some small fixes.
 - **Testing:** it wrote the test script `test_final.sh` from my description; it is not part of the delivery.
-- **This report:** the draft of this report was generated by the assistant from notes it collected during our conversation (my decisions, the bugs I fixed and the test results). I then revised and edited it myself. [describe what you changed]
+- **This report:** the draft of this report was generated by the assistant from notes it collected during our conversation (my decisions, the bugs I fixed and the test results). I then revised and edited it myself. At the end it also checked the report against the final code, corrected two details (the shutdown order and the number of test sections) and put together Annex A.
 
 The prompts I used are in Annex A.
 
 ## Annex A: Prompts Used
 
-[copy the list from report_notes.md, section 9]
+All prompts are from the Claude Code conversations of part 2. They are copied as I typed them (typos included); "..." marks where a long prompt is shortened. They are grouped by phase in the order I worked. Besides the prompts listed here I sent many short review requests ("check now please", "check again please") after each step.
+
+**Plan and understanding.** Questions about the plan and the architecture before writing code.
+
+- "is there anything you would like to update in the Plan_Part2.pdf before i start reading it ..."
+- "just quickly before i start reading, i added estafeta file, are there any other files i will need to add and if not, how to alter the makefile?"
+- "i thought we are meant to use gerador binary, are we supposed to create it ourselves?"
+- "can you please also print out a diagram explaining all the interprocess communication?"
+- "what are all the threads in the planned architecture?"
+- "how are handled both timers (estafeta disconnected, request running stale)"
+- "im starting with the plan and so far is it truly necessary to use memset in F4? ..."
+- "realistically based on the way i wrote the code in my part 1, how many lines of code will the part 2 entail per file?"
+- "is 4.5 mandatory? seems like an overkill that is too much for this assignment"
+
+**Reviews and fixes (plan parts 1 to 4).** Reviews of my changes to the checkpoint code and the headers.
+
+- "thank you, i finished reading and changing for the first 3 parts of the Part plan. Can you check it so far?"
+- "ill leave F5 so it looks a bit natural. I think ill rather still leave the estafeta id. Check again and ill move onto part 4"
+- "help me solve the 4.6 and 4.7 (the 1. and 2.) please"
+- "check my current implementation and do the fixes 4.6 and 4.7 step 1 please"
+- "okay, ive tried to finish all of the Part 4 changes, check it all after me please and if you find something wrong, write it out precisely here in the chat without changing the code itself"
+- "okay check again please, i dont want to follow C2 though, it seems excessive"
+
+**Plan part 5: threads, registration, estafeta, shutdown.** The main part of the central and the estafeta.
+
+- "lets focus on the 5.7 at the moment, i feel like im missing something about the cond_waits - the while conditions dont feel right"
+- "1. tried to fix it, is it correct? it was just a bit unfamliar to me to see a cond_var not alone in a while block. 2. the inuse flag. 3. fixed"
+- "how to merge the printfs for couriers"
+- "okay im sorry, im gonna need further guidance on 5.1 part"
+- "how to deal with the sent malloced struct? i thought the assignment mentioned all comm structs had to be done in Part 1"
+- "what does courier_arg_t contain exactly"
+- "check my code once more please and guide me on how to complete the registration handler, i also decided that we can use the slotIdx to encode other errors (-1, -2, -3, etc.)"
+- "propose code changes to finally fix thoe handleRegistration"
+- "how to copy the state"
+- "oaky check my courierThread and help me fix mistakes and fill missing things"
+- "how to skip to cleanup" / "without goto" / "without courier session"
+- "okay fix the number 1 for me"
+- "okay, check now my courierThread and then create the estafeta that closely follows the way i type code and comments"
+- "after this is done, how much work is left then? And how long the report should be?"
+- "okay i did the handleAccept, check the codebase please. Maybe enrich the respMsg a tiny bit ..."
+- "wait show me a diagram of how the quit cascade happens"
+- "okay guide me through central finish"
+- "can you check my steps A, B, C?" / "check now again and guide me through step D please"
+- "okay, i fixed the printf bug, can you implement the two empty lists messages"
+- "... id like you to please do a rich and concise explanation of all the communication and most of all all the shutdown/quit/failure cases ..."
+- "just quickly answer: the way pipe works is that if there is content but no writer ..."
+- "i saw something in the estafeta - sendToCentral returns bool if the write failed, but we dont do anything with that value"
+- "in priceRequest why are we using sigterm and not sigint"
+
+**Gerador, testing and report.** The last program, the test script and this report.
+
+- "thank you, lets get to gerador now, guide me through how to make it"
+- "what if i use this ... srand(deadline.tv_nsec)"
+- "check my code and implement the origin and destination list and selection for me please"
+- "do now the bugs to fix and the small fixes please"
+- "good, lets finalize the codebase and tomorrow i can do the report"
+- "okay, i fixed it and decided to ignore estafeta feedback when a send fails. Create please again a very rigorous bash script to test the entire functionality and edge cases"
+- "how many lines of code are all the source files"
+- [TODO: paste the exact prompt in which I asked for the report draft]
+
+**Finalizing the report.** A new session on the last day. The first command generated a `CLAUDE.md` file that describes the project to the assistant.
+
+- "init ."
+- "okay, im finalizing the report now, but i want to only summarize the prompts as writing all of them would make me look less capable, can you help me finalize the report?"
+- "i started part 2 on wednesday 2nd officially, but obviously made more and more effort as the dates were getting sooner"

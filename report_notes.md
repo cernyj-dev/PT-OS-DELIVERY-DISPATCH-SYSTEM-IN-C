@@ -121,9 +121,9 @@ not apply).
 
 **Quit while busy**
 - request back to UNASSIGNED, `deadline = now + remainingWindow` (window resumes where it
-  was, statement rule), `busyReqIdx = -1` (so the cleanup does not count it as lost),
-  announce to the free couriers (the quitting one is already free at that moment, so it
-  may also get it - harmless, it is leaving), signal `windowCond`.
+  was, statement rule), announce to the free couriers while the quitting one still counts
+  as busy (so it is skipped), THEN `busyReqIdx = -1` (so the cleanup does not count it as
+  lost), signal `windowCond`.
 
 **Death detection - EOF on the FIFOs**
 - estafeta dies (any way: kill -9, crash, closed terminal) -> kernel closes its fds ->

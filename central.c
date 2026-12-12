@@ -640,10 +640,13 @@ bool handleCourierCmd(central_state_t* state, int slotIdx, int cmd) {
             req->courierIdx = -1;
 
             int reqIdx = courier->busyReqIdx;
-            courier->busyReqIdx = -1;
 
-            // announce his request to other free couriers
+            // announce the request to the other free couriers - while this courier still
+            // counts as busy, so announceReqToFreeCouriers skips it (it is leaving anyway)
             announceReqToFreeCouriers(state, reqIdx);
+
+            // only now free the courier -> the cleanup will not count the request as lost
+            courier->busyReqIdx = -1;
 
             // announce change among requests and the need to recalibrate timer clock
             pthread_cond_signal(&state->windowCond);
